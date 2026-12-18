@@ -19,11 +19,12 @@
   "devDependencies": {
     "@types/pg": "^8.23.1",
     "drizzle-kit": "^0.31.11",
-    "vite": "^8.3.5",
+    "vite": "^8.4.4",
     "vitest": "^5.0.5"
   },
   "dependencies": {
     "drizzle-orm": "^0.45.4",
+    "mls-ts": "0.1.0",
     "pg": "^8.23.1"
   }
 }
