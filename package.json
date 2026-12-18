@@ -2,6 +2,7 @@
   "name": "consensusux",
   "private": true,
   "description": "Open source infrastructure for consent-based decision-making",
+  "license": "AGPL-3.0-or-later",
   "scripts": {
     "dev": "turbo dev",
     "build": "turbo build",
@@ -17,19 +18,19 @@
     "db:down": "docker compose down"
   },
   "devDependencies": {
+    "@eslint/js": "^9",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10",
+    "prettier": "^3",
     "turbo": "^2",
     "typescript": "^5.7",
-    "eslint": "^9",
-    "prettier": "^3",
-    "@eslint/js": "^9",
-    "typescript-eslint": "^8",
-    "eslint-config-prettier": "^10"
+    "typescript-eslint": "^8.76.0"
   },
   "packageManager": "pnpm@10.34.9",
   "pnpm": {
-    "onlyBuiltDependencies": [
-      "argon2",
-      "@signalapp/libsignal-client"
-    ]
+    "onlyBuiltDependencies": [],
+    "overrides": {
+      "esbuild": ">=0.25.0"
+    }
   }
 }

@@ -14,19 +14,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '20'
+          node-version: '22'
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d # v4.1.0
 
       - name: Get pnpm store directory
         shell: bash
         run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_ENV
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ env.STORE_PATH }}
           key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
@@ -37,13 +37,19 @@ jobs:
 
       - name: Audit
         run: pnpm audit --audit-level=high
-        continue-on-error: true
 
       - name: Lint
         run: pnpm lint
 
-      - name: Type check
+      - name: Type check (core)
         run: pnpm --filter @consensusux/core exec tsc --noEmit
+
+      - name: Type check (web)
+        run: |
+          mkdir -p apps/web/.next/types
+          echo "export {}" > apps/web/.next/types/routes.d.ts
+          echo "export {}" > apps/web/.next/types/root-params.d.ts
+          pnpm --filter @consensusux/web exec tsc --noEmit
 
       - name: Test
         run: pnpm test

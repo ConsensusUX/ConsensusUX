@@ -21,6 +21,11 @@ describe('calculateProposalScore', () => {
     expect(score.judgmentCount).toBe(0);
   });
 
+  it('does not include messageId in return value', () => {
+    const score = calculateProposalScore([]);
+    expect('messageId' in score).toBe(false);
+  });
+
   it('scores a single binary thumbs up', () => {
     const judgments = [makeJudgment({ type: 'binary', value: 1 })];
     const score = calculateProposalScore(judgments);
@@ -125,12 +130,26 @@ describe('calculateProposalScore', () => {
     const judgments = [makeJudgment({ type: 'degrees', value: -1 })];
     expect(() => calculateProposalScore(judgments)).toThrow(RangeError);
   });
+
+  it('rejects NaN binary judgment', () => {
+    const judgments = [makeJudgment({ type: 'binary', value: NaN })];
+    expect(() => calculateProposalScore(judgments)).toThrow(RangeError);
+  });
+
+  it('rejects NaN degrees judgment', () => {
+    const judgments = [makeJudgment({ type: 'degrees', value: NaN })];
+    expect(() => calculateProposalScore(judgments)).toThrow(RangeError);
+  });
+
+  it('rejects Infinity degrees judgment', () => {
+    const judgments = [makeJudgment({ type: 'degrees', value: Infinity })];
+    expect(() => calculateProposalScore(judgments)).toThrow(RangeError);
+  });
 });
 
 describe('getProposalSection', () => {
   it('returns pending when no judgments', () => {
     const score = calculateProposalScore([]);
-    score.messageId = 'm-1';
     expect(getProposalSection(score)).toBe('pending');
   });
 
@@ -138,7 +157,6 @@ describe('getProposalSection', () => {
     const score = calculateProposalScore([
       makeJudgment({ type: 'binary', value: 1 }),
     ]);
-    score.messageId = 'm-1';
     expect(getProposalSection(score)).toBe('green');
   });
 
@@ -146,7 +164,6 @@ describe('getProposalSection', () => {
     const score = calculateProposalScore([
       makeJudgment({ type: 'binary', value: 0 }),
     ]);
-    score.messageId = 'm-1';
     expect(getProposalSection(score)).toBe('red');
   });
 
@@ -156,7 +173,6 @@ describe('getProposalSection', () => {
       makeJudgment({ type: 'degrees', value: 10, judgeId: 'u-2' }),
     ];
     const score = calculateProposalScore(judgments);
-    score.messageId = 'm-1';
     expect(getProposalSection(score)).toBe('red');
   });
 
@@ -166,7 +182,6 @@ describe('getProposalSection', () => {
       makeJudgment({ type: 'degrees', value: 6, judgeId: 'u-2' }),
     ];
     const score = calculateProposalScore(judgments);
-    score.messageId = 'm-1';
     expect(getProposalSection(score)).toBe('green');
   });
 });
