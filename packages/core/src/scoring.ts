@@ -1,4 +1,5 @@
 import type { Judgment, ProposalScore } from './types';
+import { validateJudgmentValue } from './validation';
 
 /**
  * Calculate the green_score and red_score for a proposal based on its judgments.
@@ -15,29 +16,19 @@ import type { Judgment, ProposalScore } from './types';
  * Ordering rules:
  *   red_score >= 1.0 → red section (higher red = less visible)
  *   red_score < 1.0  → green section (higher green = more visible)
+ *
+ * Returns scores without messageId — the caller must associate the
+ * result with the correct message.
  */
-
-function validateJudgment(j: Judgment): void {
-  if (j.type === 'binary') {
-    if (j.value !== 0 && j.value !== 1) {
-      throw new RangeError(`Binary judgment value must be 0 or 1, got ${j.value}`);
-    }
-  } else {
-    if (!Number.isInteger(j.value) || j.value < 1 || j.value > 10) {
-      throw new RangeError(`Degrees judgment value must be integer 1-10, got ${j.value}`);
-    }
-  }
-}
-
 export function calculateProposalScore(
   judgments: Judgment[],
   chainDepth: number = 0,
-): ProposalScore {
+): Omit<ProposalScore, 'messageId'> {
   let greenScore = 0;
   let redScore = 0;
 
   for (const j of judgments) {
-    validateJudgment(j);
+    validateJudgmentValue(j.value, j.type);
 
     if (j.type === 'binary') {
       if (j.value === 1) greenScore += 1;
@@ -54,7 +45,6 @@ export function calculateProposalScore(
   const total = judgments.length || 1;
 
   return {
-    messageId: '',
     greenScore: greenScore / total,
     redScore: redScore / total,
     judgmentCount: judgments.length,
@@ -66,7 +56,7 @@ export function calculateProposalScore(
 /**
  * Determine which section a proposal belongs to in the output chat.
  */
-export function getProposalSection(score: ProposalScore): 'green' | 'red' | 'pending' {
+export function getProposalSection(score: Pick<ProposalScore, 'judgmentCount' | 'redScore'>): 'green' | 'red' | 'pending' {
   if (score.judgmentCount === 0) return 'pending';
   if (score.redScore >= 1.0) return 'red';
   return 'green';

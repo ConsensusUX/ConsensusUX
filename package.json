@@ -28,9 +28,7 @@
   },
   "packageManager": "pnpm@10.34.9",
   "pnpm": {
-    "onlyBuiltDependencies": [
-      "argon2"
-    ],
+    "onlyBuiltDependencies": [],
     "overrides": {
       "esbuild": ">=0.25.0"
     }

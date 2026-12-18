@@ -16,6 +16,7 @@ import {
   type MlsTransportData,
 } from "@wireapp/core-crypto-native";
 import { ConsensusE2EEClient, type CoreCryptoFactory } from "./client";
+import type { SerializedCiphertext } from "./types";
 
 const DOMAIN = "consensusux.test";
 const textEncoder = new TextEncoder();
@@ -25,7 +26,7 @@ let commitBundles: CommitBundle[] = [];
 /**
  * TEST-ONLY transport. Accumulates bundles in memory for assertions.
  * Production MlsTransport MUST forward bundles to the delivery service
- * immediately and NOT retain copies.
+ * immediately and NOT retain copies — see DeliveryService in types.ts.
  */
 const transport: MlsTransport = {
   async sendCommitBundle(bundle: CommitBundle) {
@@ -107,6 +108,22 @@ async function createTestClient(): Promise<ConsensusE2EEClient> {
   );
 }
 
+function lastWelcome(): unknown {
+  const bundle = commitBundles[commitBundles.length - 1];
+  if (!bundle?.welcome) {
+    throw new Error("No welcome in last commit bundle");
+  }
+  return bundle.welcome;
+}
+
+function lastCommit(): Uint8Array {
+  const bundle = commitBundles[commitBundles.length - 1];
+  if (!bundle?.commit) {
+    throw new Error("No commit in last commit bundle");
+  }
+  return bundle.commit as Uint8Array;
+}
+
 describe("ConsensusE2EEClient", () => {
   beforeEach(() => {
     commitBundles = [];
@@ -146,15 +163,11 @@ describe("ConsensusE2EEClient", () => {
 
     const bobKp = await bob.generateKeyPackage();
     await alice.addMembers("group-1", [bobKp]);
-
-    const lastBundle = commitBundles[commitBundles.length - 1];
-    expect(lastBundle).toBeDefined();
-    expect(lastBundle?.welcome).toBeDefined();
-    await bob.joinFromWelcome(lastBundle?.welcome);
+    await bob.joinFromWelcome(lastWelcome());
 
     const envelope = await alice.encryptMessage("group-1", "hello bob");
-    const plaintext = await bob.decrypt("group-1", envelope.ciphertext);
-    expect(plaintext).toBe("hello bob");
+    const result = await bob.decrypt("group-1", envelope.ciphertext);
+    expect(result).toEqual({ kind: "plaintext", text: "hello bob" });
   });
 
   it("encrypts judgment with plaintext value and encrypted reasoning", async () => {
@@ -164,9 +177,7 @@ describe("ConsensusE2EEClient", () => {
     await alice.createGroup("group-1");
     const bobKp = await bob.generateKeyPackage();
     await alice.addMembers("group-1", [bobKp]);
-    const bundle = commitBundles[commitBundles.length - 1];
-    expect(bundle?.welcome).toBeDefined();
-    await bob.joinFromWelcome(bundle?.welcome);
+    await bob.joinFromWelcome(lastWelcome());
 
     const envelope = await alice.encryptJudgment(
       "group-1",
@@ -176,18 +187,21 @@ describe("ConsensusE2EEClient", () => {
       "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     );
 
-    expect(envelope.judgmentValue).toBe(2);
-    expect(envelope.judgmentType).toBe("degrees");
-    expect(envelope.targetMessageId).toBe(
-      "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    );
+    expect(envelope.kind).toBe("judgment");
+    if (envelope.kind === "judgment") {
+      expect(envelope.judgmentValue).toBe(2);
+      expect(envelope.judgmentType).toBe("degrees");
+      expect(envelope.targetMessageId).toBe(
+        "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      );
+    }
     expect(envelope.ciphertext).toBeInstanceOf(Uint8Array);
 
-    const decryptedReasoning = await bob.decrypt(
-      "group-1",
-      envelope.ciphertext,
-    );
-    expect(decryptedReasoning).toBe("I strongly agree because...");
+    const result = await bob.decrypt("group-1", envelope.ciphertext);
+    expect(result).toEqual({
+      kind: "plaintext",
+      text: "I strongly agree because...",
+    });
   });
 
   it("removes a member and they cannot decrypt subsequent messages", async () => {
@@ -196,42 +210,116 @@ describe("ConsensusE2EEClient", () => {
 
     await alice.createGroup("group-rm");
 
-    // Get members before adding bob — only alice
     const beforeAdd = await alice.getMemberClientIds("group-rm");
     expect(beforeAdd.length).toBe(1);
 
     const bobKp = await bob.generateKeyPackage();
     await alice.addMembers("group-rm", [bobKp]);
-    const addBundle = commitBundles[commitBundles.length - 1];
-    expect(addBundle?.welcome).toBeDefined();
-    await bob.joinFromWelcome(addBundle?.welcome);
+    await bob.joinFromWelcome(lastWelcome());
 
-    // Verify bob can decrypt before removal
     const before = await alice.encryptMessage("group-rm", "before removal");
-    expect(await bob.decrypt("group-rm", before.ciphertext)).toBe(
-      "before removal",
-    );
+    const beforeResult = await bob.decrypt("group-rm", before.ciphertext);
+    expect(beforeResult).toEqual({ kind: "plaintext", text: "before removal" });
 
-    // Get members after adding bob — find bob by exclusion
     const afterAdd = await alice.getMemberClientIds("group-rm");
     expect(afterAdd.length).toBe(2);
 
-    // Identify bob's client ID using the equals() method
-    const aliceId = beforeAdd[0] as { equals(other: unknown): boolean };
-    const bobClientId = afterAdd.find(
-      (id) => !aliceId.equals(id),
-    );
-    expect(bobClientId).toBeDefined();
+    const aliceId = beforeAdd[0];
+    if (!aliceId) {
+      throw new Error("No alice ID found in group");
+    }
+    const bobClientId = afterAdd.find((id) => !aliceId.equals(id));
+    if (!bobClientId) {
+      throw new Error("Could not identify bob's client ID");
+    }
 
     await alice.removeMembers("group-rm", [bobClientId]);
 
-    // Alice sends a message after bob is removed
     const after = await alice.encryptMessage("group-rm", "after removal");
 
-    // Bob cannot decrypt — the epoch has advanced
     await expect(
       bob.decrypt("group-rm", after.ciphertext),
     ).rejects.toThrow();
+  });
+
+  it("supports 3-member groups with fan-out encryption", async () => {
+    const alice = await createTestClient();
+    const bob = await createTestClient();
+    const carol = await createTestClient();
+
+    await alice.createGroup("group-3");
+
+    // Add bob
+    const bobKp = await bob.generateKeyPackage();
+    await alice.addMembers("group-3", [bobKp]);
+    await bob.joinFromWelcome(lastWelcome());
+
+    // Add carol — bob must process the commit to stay in sync
+    const carolKp = await carol.generateKeyPackage();
+    await alice.addMembers("group-3", [carolKp]);
+    const addCarolCommit = lastCommit();
+    await carol.joinFromWelcome(lastWelcome());
+    // Bob processes the commit as a protocol message
+    const bobCommitResult = await bob.decrypt(
+      "group-3",
+      addCarolCommit as SerializedCiphertext,
+    );
+    expect(bobCommitResult.kind).toBe("protocol");
+
+    // All three can exchange messages
+    const env1 = await alice.encryptMessage("group-3", "from alice");
+    expect(await bob.decrypt("group-3", env1.ciphertext)).toEqual({
+      kind: "plaintext",
+      text: "from alice",
+    });
+    expect(await carol.decrypt("group-3", env1.ciphertext)).toEqual({
+      kind: "plaintext",
+      text: "from alice",
+    });
+
+    expect((await alice.getMemberClientIds("group-3")).length).toBe(3);
+  });
+
+  it("rotates key material and messages remain decryptable", async () => {
+    const alice = await createTestClient();
+    const bob = await createTestClient();
+
+    await alice.createGroup("group-rot");
+    const bobKp = await bob.generateKeyPackage();
+    await alice.addMembers("group-rot", [bobKp]);
+    await bob.joinFromWelcome(lastWelcome());
+
+    // Rotate alice's key material
+    await alice.updateKeyMaterial("group-rot");
+    const rotateCommit = lastCommit();
+    // Bob processes the rotation commit
+    await bob.decrypt("group-rot", rotateCommit as SerializedCiphertext);
+
+    // Messages still work after rotation
+    const envelope = await alice.encryptMessage("group-rot", "post-rotation");
+    const result = await bob.decrypt("group-rot", envelope.ciphertext);
+    expect(result).toEqual({ kind: "plaintext", text: "post-rotation" });
+  });
+
+  it("decrypt returns protocol for commit messages", async () => {
+    const alice = await createTestClient();
+    const bob = await createTestClient();
+
+    await alice.createGroup("group-proto");
+    const bobKp = await bob.generateKeyPackage();
+    await alice.addMembers("group-proto", [bobKp]);
+    await bob.joinFromWelcome(lastWelcome());
+
+    // Alice updates key material — generates a commit
+    await alice.updateKeyMaterial("group-proto");
+    const commit = lastCommit();
+
+    // Bob decrypts the commit — should be protocol, not plaintext
+    const result = await bob.decrypt(
+      "group-proto",
+      commit as SerializedCiphertext,
+    );
+    expect(result).toEqual({ kind: "protocol" });
   });
 
   it("wipes a group locally", async () => {
@@ -243,34 +331,26 @@ describe("ConsensusE2EEClient", () => {
     expect(await alice.hasGroup("temp")).toBe(false);
   });
 
-  it("rotates key material", async () => {
-    const alice = await createTestClient();
-    await alice.createGroup("group-1");
-    await alice.updateKeyMaterial("group-1");
-  });
-
   it("commits pending proposals without error", async () => {
     const alice = await createTestClient();
     await alice.createGroup("group-cp");
     await alice.commitPending("group-cp");
   });
 
-  it("encryptMessage wraps in a MessageEnvelope with null judgment fields", async () => {
+  it("encryptMessage produces a message-kind envelope", async () => {
     const alice = await createTestClient();
     await alice.createGroup("g");
 
     const envelope = await alice.encryptMessage("g", "hello");
-    expect(envelope.judgmentValue).toBeNull();
-    expect(envelope.judgmentType).toBeNull();
-    expect(envelope.targetMessageId).toBeNull();
+    expect(envelope.kind).toBe("message");
     expect(envelope.ciphertext).toBeInstanceOf(Uint8Array);
+    expect("judgmentValue" in envelope).toBe(false);
   });
 
   it("throws after destroy", async () => {
     const client = await createTestClient();
     client.destroy();
     await expect(client.createGroup("x")).rejects.toThrow("destroyed");
-    // double destroy is safe
     client.destroy();
   });
 
@@ -287,6 +367,28 @@ describe("ConsensusE2EEClient", () => {
     await alice.createGroup("g");
     await expect(alice.removeMembers("g", [])).rejects.toThrow(
       "at least one client ID",
+    );
+  });
+
+  it("rejects empty groupId", async () => {
+    const alice = await createTestClient();
+    await expect(alice.createGroup("")).rejects.toThrow(
+      "groupId must be a non-empty string",
+    );
+  });
+
+  it("rejects whitespace-only groupId", async () => {
+    const alice = await createTestClient();
+    await expect(alice.createGroup("   ")).rejects.toThrow(
+      "groupId must be a non-empty string",
+    );
+  });
+
+  it("rejects empty plaintext", async () => {
+    const alice = await createTestClient();
+    await alice.createGroup("g");
+    await expect(alice.encryptMessage("g", "")).rejects.toThrow(
+      "plaintext must not be empty",
     );
   });
 
@@ -325,11 +427,19 @@ describe("ConsensusE2EEClient", () => {
       ).rejects.toThrow(RangeError);
     });
 
-    it("rejects NaN judgment value", async () => {
+    it("rejects NaN degrees judgment", async () => {
       const alice = await createTestClient();
       await alice.createGroup("g");
       await expect(
         alice.encryptJudgment("g", "reason", NaN, "degrees", uuid),
+      ).rejects.toThrow(RangeError);
+    });
+
+    it("rejects NaN binary judgment", async () => {
+      const alice = await createTestClient();
+      await alice.createGroup("g");
+      await expect(
+        alice.encryptJudgment("g", "reason", NaN, "binary", uuid),
       ).rejects.toThrow(RangeError);
     });
 
