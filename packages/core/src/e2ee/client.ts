@@ -4,29 +4,17 @@
  * injected via factory methods. This allows tests to use the native
  * Node.js build while production uses the browser WASM build.
  */
-import type { MessageEnvelope, SerializedCiphertext, SerializedKeyPackage } from "./types.js";
+import type {
+  ClientIdRef,
+  DecryptResult,
+  MessageEnvelope,
+  SerializedCiphertext,
+  SerializedKeyPackage,
+} from "./types.js";
+import { validateJudgmentValue } from "../validation.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-function validateJudgmentValue(
-  value: number,
-  type: "binary" | "degrees",
-): void {
-  if (type === "binary") {
-    if (value !== 0 && value !== 1) {
-      throw new RangeError(
-        `Binary judgment value must be 0 or 1, got ${String(value)}`,
-      );
-    }
-  } else {
-    if (!Number.isInteger(value) || value < 1 || value > 10) {
-      throw new RangeError(
-        `Degrees judgment value must be integer 1-10, got ${String(value)}`,
-      );
-    }
-  }
-}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -51,7 +39,7 @@ export interface CoreCryptoContextLike {
   conversationExists(convId: unknown): Promise<boolean>;
   wipeConversation(convId: unknown): Promise<void>;
   commitPendingProposals(convId: unknown): Promise<void>;
-  getClientIds(convId: unknown): Promise<unknown[]>;
+  getClientIds(convId: unknown): Promise<ClientIdRef[]>;
 }
 
 export interface CredentialRefLike {
@@ -59,13 +47,17 @@ export interface CredentialRefLike {
 }
 
 export interface KeyPackageLike {
-  serialize(): Promise<Uint8Array>;
+  serialize(): Promise<Uint8Array> | Uint8Array;
 }
 
-export interface ConversationIdLike {
-  asyncToString?(): Promise<string>;
-  toString?(): string;
-}
+/**
+ * Platform-dependent ConversationId representation.
+ * Browser WASM provides asyncToString(); native provides toString().
+ * At least one must be present.
+ */
+export type ConversationIdLike =
+  | { asyncToString(): Promise<string> }
+  | { toString(): string };
 
 /**
  * Factory functions for creating core-crypto objects.
@@ -111,6 +103,7 @@ export class ConsensusE2EEClient {
 
   private constructor(cc: CoreCryptoLike, factory: CoreCryptoFactory) {
     this.cc = cc;
+    // Defensive copy: prevent post-construction mutation of the trusted factory.
     this.factory = Object.freeze({ ...factory });
   }
 
@@ -141,7 +134,7 @@ export class ConsensusE2EEClient {
     const kp = await this.cc.transaction((ctx) =>
       ctx.generateKeyPackage(cred),
     );
-    return await kp.serialize();
+    return await kp.serialize() as SerializedKeyPackage;
   }
 
   async createGroup(groupId: string): Promise<void> {
@@ -170,7 +163,7 @@ export class ConsensusE2EEClient {
     );
   }
 
-  async removeMembers(groupId: string, clientIds: unknown[]): Promise<void> {
+  async removeMembers(groupId: string, clientIds: ClientIdRef[]): Promise<void> {
     this.assertAlive();
     if (clientIds.length === 0) {
       throw new Error("removeMembers requires at least one client ID");
@@ -191,29 +184,24 @@ export class ConsensusE2EEClient {
     this.assertAlive();
     const convId = await this.cc.transaction((ctx) =>
       ctx.processWelcomeMessage(welcome),
-    );
-    if (convId.asyncToString) {
-      return await convId.asyncToString();
-    }
-    const str = convId.toString?.();
-    if (!str) {
+    ) as ConversationIdLike;
+    const str = "asyncToString" in convId
+      ? await (convId as { asyncToString(): Promise<string> }).asyncToString()
+      : convId.toString();
+    if (!str || str === "[object Object]") {
       throw new Error("Failed to extract conversation ID from Welcome message");
     }
     return str;
   }
 
+  /** Encrypt a plain (non-judgment) message. No plaintext fields are exposed to the server. */
   async encryptMessage(
     groupId: string,
     plaintext: string,
   ): Promise<MessageEnvelope> {
     this.assertAlive();
     const ciphertext = await this.encryptRaw(groupId, plaintext);
-    return {
-      ciphertext,
-      judgmentValue: null,
-      judgmentType: null,
-      targetMessageId: null,
-    };
+    return { kind: "message", ciphertext };
   }
 
   /**
@@ -243,6 +231,7 @@ export class ConsensusE2EEClient {
 
     const ciphertext = await this.encryptRaw(groupId, reasoning);
     return {
+      kind: "judgment",
       ciphertext,
       judgmentValue,
       judgmentType,
@@ -250,10 +239,17 @@ export class ConsensusE2EEClient {
     };
   }
 
+  /**
+   * Decrypt an MLS message received in a group.
+   *
+   * Returns `{ kind: "plaintext", text }` for application messages,
+   * or `{ kind: "protocol" }` for handshake messages (commits/proposals)
+   * that the MLS layer processes internally.
+   */
   async decrypt(
     groupId: string,
     ciphertext: SerializedCiphertext,
-  ): Promise<string | null> {
+  ): Promise<DecryptResult> {
     this.assertAlive();
     const convId = await this.resolveConvId(groupId);
     const result = await this.cc.transaction((ctx) =>
@@ -264,9 +260,9 @@ export class ConsensusE2EEClient {
       if (!(plainBytes instanceof Uint8Array)) {
         throw new TypeError("getPlaintext must return Uint8Array");
       }
-      return textDecoder.decode(plainBytes);
+      return { kind: "plaintext", text: textDecoder.decode(plainBytes) };
     }
-    return null;
+    return { kind: "protocol" };
   }
 
   async hasGroup(groupId: string): Promise<boolean> {
@@ -287,7 +283,7 @@ export class ConsensusE2EEClient {
     await this.cc.transaction((ctx) => ctx.commitPendingProposals(convId));
   }
 
-  async getMemberClientIds(groupId: string): Promise<unknown[]> {
+  async getMemberClientIds(groupId: string): Promise<ClientIdRef[]> {
     this.assertAlive();
     const convId = await this.resolveConvId(groupId);
     return await this.cc.transaction((ctx) => ctx.getClientIds(convId));
@@ -305,6 +301,14 @@ export class ConsensusE2EEClient {
     }
   }
 
+  /**
+   * Get the first credential from the keystore.
+   *
+   * After mlsInit, there is exactly one credential in the keystore.
+   * Per-group isolation is achieved by the group-scoped ConversationId,
+   * not by multiple credentials. If multi-credential support is added,
+   * this must be scoped to the target group.
+   */
   private async getCredential(): Promise<CredentialRefLike> {
     const creds = await this.cc.findCredentials({});
     const cred = creds[0];
@@ -318,16 +322,19 @@ export class ConsensusE2EEClient {
     if (!groupId || groupId.trim().length === 0) {
       throw new Error("groupId must be a non-empty string");
     }
-    return this.factory.createConversationId(groupId);
+    return await this.factory.createConversationId(groupId);
   }
 
   private async encryptRaw(
     groupId: string,
     plaintext: string,
   ): Promise<SerializedCiphertext> {
+    if (plaintext.length === 0) {
+      throw new Error("plaintext must not be empty");
+    }
     const convId = await this.resolveConvId(groupId);
     return await this.cc.transaction((ctx) =>
       ctx.encryptMessage(convId, textEncoder.encode(plaintext)),
-    );
+    ) as SerializedCiphertext;
   }
 }

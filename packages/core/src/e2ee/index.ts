@@ -8,6 +8,8 @@ export type {
   ConversationIdLike,
 } from "./client.js";
 export type {
+  ClientIdRef,
+  DecryptResult,
   DeliveryService,
   E2EEStorageAdapter,
   MessageEnvelope,
