@@ -2,6 +2,7 @@
   "name": "consensusux",
   "private": true,
   "description": "Open source infrastructure for consent-based decision-making",
+  "license": "AGPL-3.0-or-later",
   "scripts": {
     "dev": "turbo dev",
     "build": "turbo build",

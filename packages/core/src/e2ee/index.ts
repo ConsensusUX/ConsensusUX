@@ -1,6 +1,13 @@
 export { ConsensusE2EEClient } from "./client.js";
 export type {
-  AddMemberResult,
+  CoreCryptoFactory,
+  CoreCryptoLike,
+  CoreCryptoContextLike,
+  CredentialRefLike,
+  KeyPackageLike,
+  ConversationIdLike,
+} from "./client.js";
+export type {
   DeliveryService,
   E2EEStorageAdapter,
   MessageEnvelope,

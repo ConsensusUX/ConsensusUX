@@ -1,13 +1,10 @@
-import { MlsClient, type Group } from "mls-ts";
-import type {
-  AddMemberResult,
-  E2EEStorageAdapter,
-  MessageEnvelope,
-  SerializedCiphertext,
-  SerializedKeyPackage,
-  SerializedRatchetTree,
-  SerializedWelcome,
-} from "./types.js";
+/**
+ * This module uses types from @wireapp/core-crypto but does NOT import
+ * the module directly. The CoreCrypto instance and related objects are
+ * injected via factory methods. This allows tests to use the native
+ * Node.js build while production uses the browser WASM build.
+ */
+import type { MessageEnvelope, SerializedCiphertext, SerializedKeyPackage } from "./types.js";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -31,131 +28,188 @@ function validateJudgmentValue(
   }
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+export interface CoreCryptoLike {
+  transaction<R>(callback: (ctx: CoreCryptoContextLike) => Promise<R>): Promise<R>;
+  findCredentials(filters: Record<string, unknown>): Promise<CredentialRefLike[]>;
+  uniffiDestroy(): void;
+}
+
+export interface CoreCryptoContextLike {
+  mlsInit(clientId: unknown, transport: unknown): Promise<void>;
+  addCredential(credential: unknown): Promise<CredentialRefLike>;
+  generateKeyPackage(credentialRef: CredentialRefLike, lifetime?: number): Promise<KeyPackageLike>;
+  createConversation(convId: unknown, credRef: CredentialRefLike, externalSender?: unknown): Promise<void>;
+  addClientsToConversation(convId: unknown, kps: unknown[]): Promise<void>;
+  removeClientsFromConversation(convId: unknown, clients: unknown[]): Promise<void>;
+  updateKeyingMaterial(convId: unknown): Promise<void>;
+  processWelcomeMessage(welcome: unknown): Promise<ConversationIdLike>;
+  encryptMessage(convId: unknown, message: Uint8Array): Promise<Uint8Array>;
+  decryptMessage(convId: unknown, payload: Uint8Array): Promise<unknown>;
+  conversationExists(convId: unknown): Promise<boolean>;
+  wipeConversation(convId: unknown): Promise<void>;
+  commitPendingProposals(convId: unknown): Promise<void>;
+  getClientIds(convId: unknown): Promise<unknown[]>;
+}
+
+export interface CredentialRefLike {
+  uniffiDestroy?(): void;
+}
+
+export interface KeyPackageLike {
+  serialize(): Promise<Uint8Array>;
+}
+
+export interface ConversationIdLike {
+  asyncToString?(): Promise<string>;
+  toString?(): string;
+}
+
+/**
+ * Factory functions for creating core-crypto objects.
+ *
+ * SECURITY: This factory is a TRUSTED COMPONENT. It has full access
+ * to plaintext and key material. Implementations MUST:
+ * - Use only @wireapp/core-crypto or @wireapp/core-crypto-native
+ * - Never log, copy, or transmit plaintext or key material
+ * - Never wrap CoreCrypto in a proxy that intercepts operations
+ *
+ * The application MUST NOT accept factory implementations from
+ * untrusted sources (plugins, user code, dynamic imports).
+ */
+export interface CoreCryptoFactory {
+  createDatabase(): Promise<unknown>;
+  createCoreCrypto(db: unknown): Promise<CoreCryptoLike>;
+  createClientId(userUuid: string, deviceId: string, domain: string): Promise<unknown>;
+  createCredential(cipherSuite: unknown, clientId: unknown): Promise<unknown>;
+  createConversationId(groupId: string): Promise<unknown>;
+  createKeyPackage(bytes: Uint8Array): Promise<unknown>;
+  defaultCipherSuite(): Promise<unknown>;
+  isApplicationMessage(decrypted: unknown): boolean;
+  getPlaintext(decrypted: unknown): Uint8Array;
+}
+
 /**
  * ConsensusUX E2EE client.
  *
- * Wraps mls-ts with group-scoped identity and hybrid plaintext/ciphertext
- * message envelopes for judgment scoring.
+ * Wraps @wireapp/core-crypto (OpenMLS, GPL-3.0) with group-scoped
+ * identity and hybrid plaintext/ciphertext message envelopes for
+ * judgment scoring.
  *
- * Each instance represents one user's device within one group.
+ * All mutations happen inside atomic transactions — if any operation
+ * fails, the keystore rolls back automatically.
+ *
  * Per-group identity isolation: a separate credential per group,
  * no cross-group linkage.
- *
- * LIMITATION (mls-ts 0.1.0): The underlying WASM bindings do not yet
- * expose member removal or self-update (key rotation). Until they do,
- * `leaveGroup` only clears local state — it does NOT cryptographically
- * exclude the leaving member from future epochs.
  */
 export class ConsensusE2EEClient {
-  private client: MlsClient;
-  private adapter: E2EEStorageAdapter | null;
-  private groups: Map<string, Group> = new Map();
-  private leftGroups: Set<string> = new Set();
+  private cc: CoreCryptoLike;
+  private factory: CoreCryptoFactory;
+  private destroyed = false;
 
-  private constructor(
-    client: MlsClient,
-    adapter: E2EEStorageAdapter | null = null,
-  ) {
-    this.client = client;
-    this.adapter = adapter;
+  private constructor(cc: CoreCryptoLike, factory: CoreCryptoFactory) {
+    this.cc = cc;
+    this.factory = Object.freeze({ ...factory });
   }
 
-  /**
-   * Create an in-memory client (for tests or ephemeral sessions).
-   * @param identity - Group-scoped identity string (e.g. group-scoped username)
-   */
-  static create(identity: string): ConsensusE2EEClient {
-    return new ConsensusE2EEClient(new MlsClient(identity));
-  }
-
-  /**
-   * Open a persistent client, restoring prior state or starting fresh.
-   * @param identity - Group-scoped identity string
-   * @param adapter - Storage adapter for persisting MLS state
-   */
-  static async open(
-    identity: string,
-    adapter: E2EEStorageAdapter,
+  static async create(
+    userUuid: string,
+    deviceId: string,
+    domain: string,
+    transport: unknown,
+    factory: CoreCryptoFactory,
   ): Promise<ConsensusE2EEClient> {
-    const mlsAdapter = {
-      load: (key: string) => adapter.load(key),
-      save: (key: string, data: Uint8Array) => adapter.save(key, data),
-    };
-    const client = await MlsClient.open(identity, mlsAdapter);
-    return new ConsensusE2EEClient(client, adapter);
+    const db = await factory.createDatabase();
+    const cc = await factory.createCoreCrypto(db);
+    const clientId = await factory.createClientId(userUuid, deviceId, domain);
+    const cipherSuite = await factory.defaultCipherSuite();
+    const credential = await factory.createCredential(cipherSuite, clientId);
+
+    await cc.transaction(async (ctx) => {
+      await ctx.mlsInit(clientId, transport);
+      await ctx.addCredential(credential);
+    });
+
+    return new ConsensusE2EEClient(cc, factory);
   }
 
-  /**
-   * Generate a KeyPackage to publish so others can add this client to a group.
-   * In the QR onboarding flow, this is generated after scanning the QR code.
-   */
-  generateKeyPackage(): SerializedKeyPackage {
-    return this.client.keyPackage();
+  async generateKeyPackage(): Promise<SerializedKeyPackage> {
+    this.assertAlive();
+    const cred = await this.getCredential();
+    const kp = await this.cc.transaction((ctx) =>
+      ctx.generateKeyPackage(cred),
+    );
+    return await kp.serialize();
   }
 
-  /**
-   * Create a new MLS group (e.g. when creating a new chat).
-   * The creator is the sole member until others are added.
-   */
-  createGroup(groupId: string): void {
-    const group = this.client.createGroup(groupId);
-    this.groups.set(groupId, group);
+  async createGroup(groupId: string): Promise<void> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    const cred = await this.getCredential();
+    await this.cc.transaction((ctx) =>
+      ctx.createConversation(convId, cred),
+    );
   }
 
-  /**
-   * Add a member to a group using their published KeyPackage.
-   * Returns the Welcome + handshake messages to distribute.
-   */
-  addMember(
+  async addMembers(
     groupId: string,
-    memberKeyPackage: SerializedKeyPackage,
-  ): AddMemberResult {
-    const group = this.getGroup(groupId);
-    const result = group.add(memberKeyPackage);
-    return {
-      welcome: result.welcome,
-      ratchetTree: result.ratchetTree,
-      proposal: result.proposal,
-      commit: result.commit,
-    };
-  }
-
-  /**
-   * Join a group from a Welcome message (received after being added).
-   */
-  joinGroup(
-    groupId: string,
-    welcome: SerializedWelcome,
-    ratchetTree: SerializedRatchetTree,
-  ): void {
-    const group = this.client.joinGroup(welcome, ratchetTree, groupId);
-    this.groups.set(groupId, group);
-  }
-
-  /**
-   * Leave a group: release the WASM handle and clear local state.
-   *
-   * LIMITATION: This only clears local state. mls-ts 0.1.0 does not
-   * expose MLS remove proposals, so the leaving member is NOT
-   * cryptographically excluded from future epochs. Other members
-   * should re-create the group to achieve true forward secrecy
-   * after a member departure.
-   */
-  leaveGroup(groupId: string): void {
-    const group = this.groups.get(groupId);
-    if (group) {
-      group.free();
-      this.groups.delete(groupId);
+    keyPackages: SerializedKeyPackage[],
+  ): Promise<void> {
+    this.assertAlive();
+    if (keyPackages.length === 0) {
+      throw new Error("addMembers requires at least one KeyPackage");
     }
-    this.leftGroups.add(groupId);
+    const convId = await this.resolveConvId(groupId);
+    const kps = await Promise.all(
+      keyPackages.map((bytes) => this.factory.createKeyPackage(bytes)),
+    );
+    await this.cc.transaction((ctx) =>
+      ctx.addClientsToConversation(convId, kps),
+    );
   }
 
-  /**
-   * Encrypt a regular (non-judgment) message and wrap it in a MessageEnvelope.
-   */
-  encryptMessage(groupId: string, plaintext: string): MessageEnvelope {
+  async removeMembers(groupId: string, clientIds: unknown[]): Promise<void> {
+    this.assertAlive();
+    if (clientIds.length === 0) {
+      throw new Error("removeMembers requires at least one client ID");
+    }
+    const convId = await this.resolveConvId(groupId);
+    await this.cc.transaction((ctx) =>
+      ctx.removeClientsFromConversation(convId, clientIds),
+    );
+  }
+
+  async updateKeyMaterial(groupId: string): Promise<void> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    await this.cc.transaction((ctx) => ctx.updateKeyingMaterial(convId));
+  }
+
+  async joinFromWelcome(welcome: unknown): Promise<string> {
+    this.assertAlive();
+    const convId = await this.cc.transaction((ctx) =>
+      ctx.processWelcomeMessage(welcome),
+    );
+    if (convId.asyncToString) {
+      return await convId.asyncToString();
+    }
+    const str = convId.toString?.();
+    if (!str) {
+      throw new Error("Failed to extract conversation ID from Welcome message");
+    }
+    return str;
+  }
+
+  async encryptMessage(
+    groupId: string,
+    plaintext: string,
+  ): Promise<MessageEnvelope> {
+    this.assertAlive();
+    const ciphertext = await this.encryptRaw(groupId, plaintext);
     return {
-      ciphertext: this.encryptRaw(groupId, plaintext),
+      ciphertext,
       judgmentValue: null,
       judgmentType: null,
       targetMessageId: null,
@@ -163,120 +217,117 @@ export class ConsensusE2EEClient {
   }
 
   /**
-   * Encrypt and wrap a judgment message.
-   * The judgment value stays plaintext for server-side scoring.
-   * The reasoning text is encrypted.
+   * Encrypt a judgment message. The judgment value stays plaintext
+   * for server-side scoring. The reasoning text is encrypted.
+   *
+   * SECURITY: Server-side scoring MUST re-validate judgmentValue
+   * and judgmentType before incorporating into scores. Client-side
+   * validation is defense-in-depth, not the trust boundary.
    *
    * @throws {RangeError} if judgmentValue is out of range
    * @throws {Error} if targetMessageId is not a valid UUID
    */
-  encryptJudgment(
+  async encryptJudgment(
     groupId: string,
     reasoning: string,
     judgmentValue: number,
     judgmentType: "binary" | "degrees",
     targetMessageId: string,
-  ): MessageEnvelope {
+  ): Promise<MessageEnvelope> {
+    this.assertAlive();
     validateJudgmentValue(judgmentValue, judgmentType);
 
     if (!UUID_RE.test(targetMessageId)) {
       throw new Error("targetMessageId must be a valid UUID");
     }
 
+    const ciphertext = await this.encryptRaw(groupId, reasoning);
     return {
-      ciphertext: this.encryptRaw(groupId, reasoning),
+      ciphertext,
       judgmentValue,
       judgmentType,
       targetMessageId,
     };
   }
 
-  /**
-   * Decrypt a received message.
-   * Returns null for handshake messages (Proposals/Commits) which are
-   * processed but produce no plaintext.
-   */
-  decrypt(groupId: string, ciphertext: SerializedCiphertext): string | null {
-    const group = this.getGroup(groupId);
-    return group.receiveText(ciphertext);
-  }
-
-  /**
-   * Process a received handshake message (Proposal or Commit).
-   * These advance the group's epoch but produce no plaintext.
-   */
-  processHandshake(groupId: string, message: Uint8Array): void {
-    const group = this.getGroup(groupId);
-    group.receive(message);
-  }
-
-  /**
-   * Export the current ratchet tree (needed when adding new members).
-   */
-  exportRatchetTree(groupId: string): SerializedRatchetTree {
-    const group = this.getGroup(groupId);
-    return group.exportRatchetTree();
-  }
-
-  /**
-   * Persist the client's current state (persistent clients only).
-   */
-  async save(): Promise<void> {
-    await this.client.save();
-  }
-
-  /**
-   * Clear all persisted state for this client. Use when a user
-   * needs to wipe their cryptographic material (e.g. device handoff,
-   * emergency data destruction).
-   */
-  async clearState(identity: string): Promise<void> {
-    if (this.adapter) {
-      await this.adapter.clear(identity);
-    }
-    for (const group of this.groups.values()) {
-      group.free();
-    }
-    this.groups.clear();
-    this.leftGroups.clear();
-  }
-
-  /**
-   * Check if this client is a member of a group.
-   */
-  hasGroup(groupId: string): boolean {
-    if (this.leftGroups.has(groupId)) return false;
-    return this.groups.has(groupId) || this.client.group(groupId) != null;
-  }
-
-  /**
-   * Release all WASM handles. Call on shutdown or when discarding
-   * the client.
-   */
-  destroy(): void {
-    for (const [, group] of this.groups) {
-      group.free();
-    }
-    this.groups.clear();
-    this.client.free();
-  }
-
-  private encryptRaw(groupId: string, plaintext: string): SerializedCiphertext {
-    const group = this.getGroup(groupId);
-    return group.send(plaintext);
-  }
-
-  private getGroup(groupId: string): Group {
-    let group = this.groups.get(groupId);
-    if (!group) {
-      group = this.client.group(groupId) ?? undefined;
-      if (group) {
-        this.groups.set(groupId, group);
+  async decrypt(
+    groupId: string,
+    ciphertext: SerializedCiphertext,
+  ): Promise<string | null> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    const result = await this.cc.transaction((ctx) =>
+      ctx.decryptMessage(convId, ciphertext),
+    );
+    if (this.factory.isApplicationMessage(result)) {
+      const plainBytes = this.factory.getPlaintext(result);
+      if (!(plainBytes instanceof Uint8Array)) {
+        throw new TypeError("getPlaintext must return Uint8Array");
       }
+      return textDecoder.decode(plainBytes);
     }
-    if (!group) {
-      throw new Error("Not a member of the requested group");
+    return null;
+  }
+
+  async hasGroup(groupId: string): Promise<boolean> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    return await this.cc.transaction((ctx) => ctx.conversationExists(convId));
+  }
+
+  async wipeGroup(groupId: string): Promise<void> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    await this.cc.transaction((ctx) => ctx.wipeConversation(convId));
+  }
+
+  async commitPending(groupId: string): Promise<void> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    await this.cc.transaction((ctx) => ctx.commitPendingProposals(convId));
+  }
+
+  async getMemberClientIds(groupId: string): Promise<unknown[]> {
+    this.assertAlive();
+    const convId = await this.resolveConvId(groupId);
+    return await this.cc.transaction((ctx) => ctx.getClientIds(convId));
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.cc.uniffiDestroy();
+  }
+
+  private assertAlive(): void {
+    if (this.destroyed) {
+      throw new Error("ConsensusE2EEClient has been destroyed");
     }
-    return group;
+  }
+
+  private async getCredential(): Promise<CredentialRefLike> {
+    const creds = await this.cc.findCredentials({});
+    const cred = creds[0];
+    if (!cred) {
+      throw new Error("No credentials available — was the client initialized?");
+    }
+    return cred;
+  }
+
+  private async resolveConvId(groupId: string): Promise<unknown> {
+    if (!groupId || groupId.trim().length === 0) {
+      throw new Error("groupId must be a non-empty string");
+    }
+    return this.factory.createConversationId(groupId);
+  }
+
+  private async encryptRaw(
+    groupId: string,
+    plaintext: string,
+  ): Promise<SerializedCiphertext> {
+    const convId = await this.resolveConvId(groupId);
+    return await this.cc.transaction((ctx) =>
+      ctx.encryptMessage(convId, textEncoder.encode(plaintext)),
+    );
   }
 }

@@ -2,8 +2,9 @@
  * E2EE types for ConsensusUX MLS integration.
  *
  * All byte arrays are MLS protocol messages (KeyPackages, Welcome,
- * Commits, ApplicationMessages) produced by OpenMLS via mls-ts.
- * The server never sees plaintext — only these opaque blobs.
+ * Commits, ApplicationMessages) produced by OpenMLS via
+ * @wireapp/core-crypto. The server never sees plaintext — only
+ * these opaque blobs.
  */
 
 /** Serialised MLS KeyPackage. Published so others can add this member to a group. */
@@ -20,18 +21,6 @@ export type SerializedHandshake = Uint8Array;
 
 /** Serialised MLS ApplicationMessage (ciphertext). */
 export type SerializedCiphertext = Uint8Array;
-
-/** Result of adding a member to an MLS group. */
-export interface AddMemberResult {
-  /** Send to the new member so they can join. */
-  welcome: SerializedWelcome;
-  /** Send alongside welcome for the joiner. */
-  ratchetTree: SerializedRatchetTree;
-  /** Distribute to all existing members (apply before commit). */
-  proposal: SerializedHandshake;
-  /** Distribute to all existing members (apply after proposal). */
-  commit: SerializedHandshake;
-}
 
 /**
  * A ConsensusUX message envelope.
@@ -96,18 +85,17 @@ export interface DeliveryService {
 /**
  * Client-side storage adapter for persisting MLS group state.
  *
- * mls-ts's MlsClient.open() accepts a storage adapter.
- * This interface defines what ConsensusUX needs.
+ * @wireapp/core-crypto handles its own encrypted keystore (IndexedDB
+ * with AES-256-GCM on WASM, SQLCipher on native). This interface is
+ * for any additional application-level state that needs to persist
+ * alongside the crypto state.
  *
- * SECURITY: Implementations MUST encrypt snapshots before writing to
- * persistent storage. MLS state contains private signing keys and
- * epoch secrets. Use platform-specific secure key storage for the
- * wrapping key:
+ * SECURITY: Implementations MUST encrypt data before writing to
+ * persistent storage. Use platform-specific secure key storage
+ * for the wrapping key:
  * - iOS: Keychain Services
  * - Android: AndroidKeyStore
  * - Browser: SubtleCrypto with password-derived key
- *
- * The in-memory Map adapter in tests is NOT safe for production.
  */
 export interface E2EEStorageAdapter {
   /** Load a snapshot for a client identity. Returns null if none exists. */
